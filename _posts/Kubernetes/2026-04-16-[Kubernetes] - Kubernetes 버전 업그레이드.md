@@ -84,165 +84,138 @@ done
 $ vi create_kubernetes_rpm.sh
 ```
 ```bash
-#!/bin/bash
-set -euo pipefail
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
 VERSIONS=(
   "1.31.14"
   "1.32.13"
   "1.33.13"
-  "1.34.12"
+  "1.34.11"
   "1.35.9"
   "1.36.5"
   "1.37.1"
 )
 
-# 버전별 폴더를 현재 디렉토리 하위에 생성
-BASE_DIR="./"
-
-# DNF Repository 이름
-K8S_REPO="kubernetes"
-CRIO_REPO="cri-o"
+# 기본값: 실행한 디렉토리 아래에 버전별 폴더 생성
+BASE_DIR="${BASE_DIR:-$(pwd)}"
 
 ARCH="$(uname -m)"
-
-case "${ARCH}" in
-  x86_64)
-    PKG_ARCH="x86_64"
-    ;;
-  aarch64|arm64)
-    PKG_ARCH="aarch64"
-    ;;
-  *)
-    echo "[ERROR] Unsupported architecture: ${ARCH}"
-    exit 1
-    ;;
+case "$ARCH" in
+  x86_64|aarch64) PKG_ARCH="$ARCH" ;;
+  *) echo "[ERROR] 지원하지 않는 아키텍처: $ARCH" >&2; exit 1 ;;
 esac
 
-command -v dnf >/dev/null 2>&1 || {
-  echo "[ERROR] dnf command not found"
+for cmd in dnf awk sort find tee; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "[ERROR] 필수 명령 없음: $cmd" >&2; exit 1; }
+done
+
+# dnf download 명령은 dnf-plugins-core 패키지가 제공
+if ! dnf download --help >/dev/null 2>&1; then
+  echo "[ERROR] 'dnf download' 명령을 사용할 수 없습니다. dnf-plugins-core 설치를 확인하세요." >&2
   exit 1
+fi
+
+mkdir -p "$BASE_DIR"
+SUCCESS=()
+FAILED=()
+
+# repoquery 출력: name|version|release|arch
+# 요청한 정확한 버전이 존재하면 그 버전의 가장 높은 release를 선택
+query_exact() {
+  local repo_id="$1" repo_url="$2" pkg="$3" wanted="$4"
+  dnf -q --disablerepo='*' \
+    --repofrompath="${repo_id},${repo_url}" \
+    --enablerepo="$repo_id" --disableexcludes=all \
+    repoquery --available \
+    --qf '%{name}|%{version}|%{release}|%{arch}' "$pkg" \
+    | awk -F '|' -v p="$pkg" -v v="$wanted" -v a="$PKG_ARCH" \
+      '$1==p && $2==v && $4==a { print $3 "|" $1 "-" $2 "-" $3 "." $4 }' \
+    | sort -t '|' -k1,1V | tail -n 1 | cut -d '|' -f2-
 }
 
-mkdir -p "${BASE_DIR}"
-
-get_pkg_rel() {
-  local repo="$1"
-  local pkg="$2"
-  local ver="$3"
-
-  dnf --disablerepo='*' \
-      --enablerepo="${repo}" \
-      --showduplicates list "${pkg}.${PKG_ARCH}" 2>/dev/null \
-    | awk -v p="${pkg}" -v v="${ver}" '
-        $1 ~ "^"p"\\." && $2 ~ "^"v"-" {
-          print $2
-          exit
-        }
-      '
-}
-
-get_latest_rel() {
-  local repo="$1"
-  local pkg="$2"
-
-  dnf --disablerepo='*' \
-      --enablerepo="${repo}" \
-      --showduplicates list "${pkg}.${PKG_ARCH}" 2>/dev/null \
-    | awk -v p="${pkg}" '
-        $1 ~ "^"p"\\." {
-          rel=$2
-        }
-        END {
-          if (rel != "") print rel
-        }
-      '
+# 동일 마이너 버전 저장소 내 최신 패키지 선택
+query_latest() {
+  local repo_id="$1" repo_url="$2" pkg="$3"
+  dnf -q --disablerepo='*' \
+    --repofrompath="${repo_id},${repo_url}" \
+    --enablerepo="$repo_id" --disableexcludes=all \
+    repoquery --available \
+    --qf '%{name}|%{version}|%{release}|%{arch}' "$pkg" \
+    | awk -F '|' -v p="$pkg" -v a="$PKG_ARCH" \
+      '$1==p && $4==a {print $2 "-" $3 "|" $1 "-" $2 "-" $3 "." $4}' \
+    | sort -t '|' -k1,1V | tail -n 1 | cut -d '|' -f2-
 }
 
 for ver in "${VERSIONS[@]}"; do
+  minor="${ver%.*}"
+  K8S_REPO="k8s-${minor}"
+  CRIO_REPO="crio-${minor}"
+  K8S_URL="https://pkgs.k8s.io/core:/stable:/v${minor}/rpm/"
+  CRIO_URL="https://download.opensuse.org/repositories/isv:/cri-o:/stable:/v${minor}/rpm/"
   target_dir="${BASE_DIR}/${ver}"
-  mkdir -p "${target_dir}"
+  mkdir -p "$target_dir"
+  if find "$target_dir" -maxdepth 1 -type f -name "*.rpm" -print -quit | grep -q .; then
+    echo "[WARN] $target_dir 에 이전 RPM 파일이 존재합니다. 필요 시 새 폴더에서 실행하세요."
+  fi
+  log_file="${target_dir}/download.log"
+  printf '\n========== Kubernetes %s / CRI-O %s (%s) ==========\n' "$ver" "$minor" "$PKG_ARCH" | tee "$log_file"
 
-  echo "========================================"
-  echo "Downloading Kubernetes + CRI-O RPMs"
-  echo "Version      : v${ver}"
-  echo "K8S Repo     : ${K8S_REPO}"
-  echo "CRI-O Repo   : ${CRIO_REPO}"
-  echo "Architecture : ${PKG_ARCH}"
-  echo "Target Dir   : ${target_dir}"
-  echo "========================================"
+  # 조회 중 네트워크 오류가 나더라도 해당 버전을 실패로 기록하고 다음 버전 진행
+  kubeadm_pkg="$(query_exact "$K8S_REPO" "$K8S_URL" kubeadm "$ver")" || kubeadm_pkg=""
+  kubelet_pkg="$(query_exact "$K8S_REPO" "$K8S_URL" kubelet "$ver")" || kubelet_pkg=""
+  kubectl_pkg="$(query_exact "$K8S_REPO" "$K8S_URL" kubectl "$ver")" || kubectl_pkg=""
+  cri_tools_pkg="$(query_latest "$K8S_REPO" "$K8S_URL" cri-tools)" || cri_tools_pkg=""
+  cni_pkg="$(query_latest "$K8S_REPO" "$K8S_URL" kubernetes-cni)" || cni_pkg=""
+  crio_pkg="$(query_latest "$CRIO_REPO" "$CRIO_URL" cri-o)" || crio_pkg=""
 
-  kubeadm_rel="$(get_pkg_rel "${K8S_REPO}" kubeadm "${ver}")"
-  kubelet_rel="$(get_pkg_rel "${K8S_REPO}" kubelet "${ver}")"
-  kubectl_rel="$(get_pkg_rel "${K8S_REPO}" kubectl "${ver}")"
+  printf 'kubeadm=%s\nkubelet=%s\nkubectl=%s\ncri-tools=%s\nkubernetes-cni=%s\ncri-o=%s\n' \
+    "${kubeadm_pkg:-NOT_FOUND}" "${kubelet_pkg:-NOT_FOUND}" \
+    "${kubectl_pkg:-NOT_FOUND}" "${cri_tools_pkg:-NOT_FOUND}" \
+    "${cni_pkg:-NOT_FOUND}" "${crio_pkg:-NOT_FOUND}" \
+    | tee "${target_dir}/selected-packages.txt" | tee -a "$log_file"
 
-  critools_rel="$(get_latest_rel "${K8S_REPO}" cri-tools)"
-  cni_rel="$(get_latest_rel "${K8S_REPO}" kubernetes-cni)"
-
-  crio_rel="$(get_latest_rel "${CRIO_REPO}" cri-o)"
-
-  if [[ -z "${kubeadm_rel}" || -z "${kubelet_rel}" || -z "${kubectl_rel}" || -z "${critools_rel}" || -z "${cni_rel}" || -z "${crio_rel}" ]]; then
-    echo "[ERROR] 패키지 조회 실패"
-    echo "Version        : ${ver}"
-    echo "Architecture   : ${PKG_ARCH}"
-    echo "kubeadm        : ${kubeadm_rel:-NOT_FOUND}"
-    echo "kubelet        : ${kubelet_rel:-NOT_FOUND}"
-    echo "kubectl        : ${kubectl_rel:-NOT_FOUND}"
-    echo "cri-tools      : ${critools_rel:-NOT_FOUND}"
-    echo "kubernetes-cni : ${cni_rel:-NOT_FOUND}"
-    echo "cri-o          : ${crio_rel:-NOT_FOUND}"
-    exit 1
+  if [[ -z "$kubeadm_pkg" || -z "$kubelet_pkg" || -z "$kubectl_pkg" || \
+        -z "$cri_tools_pkg" || -z "$cni_pkg" || -z "$crio_pkg" ]]; then
+    echo "[FAIL] $ver: 필요한 패키지를 조회하지 못했습니다." | tee -a "$log_file"
+    FAILED+=("$ver (package lookup)")
+    continue
   fi
 
-  K8S_PKGS=(
-    "kubeadm-${kubeadm_rel}.${PKG_ARCH}"
-    "kubelet-${kubelet_rel}.${PKG_ARCH}"
-    "kubectl-${kubectl_rel}.${PKG_ARCH}"
-    "cri-tools-${critools_rel}.${PKG_ARCH}"
-    "kubernetes-cni-${cni_rel}.${PKG_ARCH}"
+  repo_args=(
+    --disablerepo='*'
+    --repofrompath="${K8S_REPO},${K8S_URL}"
+    --repofrompath="${CRIO_REPO},${CRIO_URL}"
+    --enablerepo="$K8S_REPO"
+    --enablerepo="$CRIO_REPO"
+    --disableexcludes=all
   )
 
-  CRIO_PKGS=(
-    "cri-o-${crio_rel}.${PKG_ARCH}"
-  )
+  pkgs=("$kubeadm_pkg" "$kubelet_pkg" "$kubectl_pkg" \
+        "$cri_tools_pkg" "$cni_pkg" "$crio_pkg")
 
-  echo "Found Kubernetes packages:"
-  printf '  %s\n' "${K8S_PKGS[@]}"
-
-  echo
-  echo "Found CRI-O packages:"
-  printf '  %s\n' "${CRIO_PKGS[@]}"
-  echo
-
-  dnf download --resolve \
-    --disablerepo='*' \
-    --enablerepo="${K8S_REPO}" \
-    --disableexcludes="${K8S_REPO}" \
-    --destdir="${target_dir}" \
-    "${K8S_PKGS[@]}"
-
-  dnf download --resolve \
-    --disablerepo='*' \
-    --enablerepo="${CRIO_REPO}" \
-    --disableexcludes="${CRIO_REPO}" \
-    --destdir="${target_dir}" \
-    "${CRIO_PKGS[@]}"
-
-  echo
-  echo "[OK] v${ver} RPM download completed"
-  echo
+  echo "[INFO] Downloading only the six selected RPM packages..." | tee -a "$log_file"
+  if dnf -y "${repo_args[@]}" download \
+      --destdir="$target_dir" "${pkgs[@]}" 2>&1 | tee -a "$log_file"; then
+    find "$target_dir" -maxdepth 1 -type f -name '*.rpm' -printf '%f\n' | sort \
+      > "${target_dir}/rpm-list.txt"
+    rpm_count="$(wc -l < "${target_dir}/rpm-list.txt")"
+    echo "[OK] $ver: ${rpm_count} RPM(s)" | tee -a "$log_file"
+    SUCCESS+=("$ver")
+  else
+    echo "[FAIL] $ver: RPM 다운로드 실패" | tee -a "$log_file"
+    FAILED+=("$ver (download)")
+  fi
 done
 
-echo "========================================"
-echo "All RPM downloads completed"
-echo "Base Directory: ${BASE_DIR}"
-echo "========================================"
+printf '\n========== SUMMARY ==========\n'
+printf 'SUCCESS (%s): %s\n' "${#SUCCESS[@]}" "${SUCCESS[*]:-none}"
+printf 'FAILED  (%s): %s\n' "${#FAILED[@]}" "${FAILED[*]:-none}"
+printf 'Base directory: %s\n' "$BASE_DIR"
 
-for ver in "${VERSIONS[@]}"; do
-  echo
-  echo "[v${ver}]"
-  find "${BASE_DIR}/${ver}" -name "*.rpm" -type f | sort
-done
+if (( ${#FAILED[@]} > 0 )); then
+  exit 1
+fi
 ```
 
 * * *
